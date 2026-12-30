@@ -77,7 +77,7 @@ async function start() {
   app.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
-      service: 'Digital In App - Restaurant POS & Billing SaaS API',
+      service: 'DineX POS - Smart Restaurant Management API (by Digital In App)',
       dbMode: store.mode,
       timestamp: new Date().toISOString(),
     });
@@ -114,7 +114,7 @@ async function start() {
     }
     res.json({
       status: 'ok',
-      service: 'Digital In App - Restaurant POS & Billing SaaS API',
+      service: 'DineX POS - Smart Restaurant Management API (by Digital In App)',
       health: '/health',
       admin: '/admin/',
     });
