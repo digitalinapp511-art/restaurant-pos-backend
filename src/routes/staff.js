@@ -8,6 +8,40 @@ const { logAudit } = require('../utils/audit');
 const router = express.Router();
 router.use(authenticate);
 
+function getDutyConfig(restaurant) {
+  const dutyHours = Number(restaurant?.dutyHours) > 0 ? Number(restaurant.dutyHours) : 8;
+  const shortLeaveMinHours =
+    Number(restaurant?.shortLeaveMinHours) > 0 ? Number(restaurant.shortLeaveMinHours) : Math.max(1, dutyHours - 2);
+  const halfDayMinHours =
+    Number(restaurant?.halfDayMinHours) > 0 ? Number(restaurant.halfDayMinHours) : Math.max(0.5, dutyHours / 2);
+  return { dutyHours, shortLeaveMinHours, halfDayMinHours };
+}
+
+function calculateDutyResult(checkInIso, checkOutIso, restaurant) {
+  const { dutyHours, shortLeaveMinHours, halfDayMinHours } = getDutyConfig(restaurant);
+  if (!checkInIso || !checkOutIso) {
+    return { workedMinutes: 0, workedHours: 0, workedLabel: '-', requiredHours: dutyHours, status: 'present' };
+  }
+  const start = new Date(checkInIso).getTime();
+  const end = new Date(checkOutIso).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) {
+    return { workedMinutes: 0, workedHours: 0, workedLabel: '0h 0m', requiredHours: dutyHours, status: 'absent' };
+  }
+  const workedMinutes = Math.round((end - start) / 60000);
+  const workedHours = round2(workedMinutes / 60);
+  const hrs = Math.floor(workedMinutes / 60);
+  const mins = workedMinutes % 60;
+  const workedLabel = `${hrs}h ${mins}m`;
+
+  let status = 'present';
+  if (workedHours >= dutyHours) status = 'present';
+  else if (workedHours >= shortLeaveMinHours) status = 'short_leave';
+  else if (workedHours >= halfDayMinHours) status = 'half_day';
+  else status = 'absent';
+
+  return { workedMinutes, workedHours, workedLabel, requiredHours: dutyHours, status };
+}
+
 // GET /api/staff
 router.get('/', authorize('staff:read'), async (req, res, next) => {
   try {
@@ -29,10 +63,12 @@ router.get('/', authorize('staff:read'), async (req, res, next) => {
       cashierSalesMap[name].totalSales = round2(cashierSalesMap[name].totalSales + Number(inv.grandTotal || 0));
     }
 
+    const restaurant = req.tenantId ? await store.findOne('restaurants', { id: req.tenantId }) : null;
     res.json({
       staff: safeUsers,
       attendance,
       payouts,
+      dutyConfig: getDutyConfig(restaurant),
       cashierSales: Object.values(cashierSalesMap),
       auditLogs: logs.slice(0, 40),
     });
@@ -162,7 +198,8 @@ router.get('/attendance/me', async (req, res, next) => {
     records.sort((a, b) => String(b.date).localeCompare(String(a.date)));
     const today = new Date().toISOString().slice(0, 10);
     const todayRecord = records.find((r) => r.date === today) || null;
-    res.json({ today: todayRecord, history: records.slice(0, 30) });
+    const restaurant = req.tenantId ? await store.findOne('restaurants', { id: req.tenantId }) : null;
+    res.json({ today: todayRecord, dutyConfig: getDutyConfig(restaurant), history: records.slice(0, 30) });
   } catch (err) {
     next(err);
   }
@@ -189,8 +226,10 @@ router.post('/attendance/self', async (req, res, next) => {
     if (!['check_in', 'check_out'].includes(action)) {
       return res.status(400).json({ error: 'action must be check_in or check_out' });
     }
-    const today = new Date().toISOString().slice(0, 10);
+    const nowIso = new Date().toISOString();
+    const today = nowIso.slice(0, 10);
     const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    const restaurant = req.tenantId ? await store.findOne('restaurants', { id: req.tenantId }) : null;
     const existing = await store.findOne('attendance', {
       restaurantId: req.tenantId,
       userId: req.user.id,
@@ -201,15 +240,28 @@ router.post('/attendance/self', async (req, res, next) => {
       if (!existing) {
         return res.status(400).json({ error: 'Please check in first before checking out.' });
       }
+      const calc = calculateDutyResult(existing.checkInAt || existing.createdAt, nowIso, restaurant);
       const updated = await store.update('attendance', { id: existing.id }, {
         checkOut: timeStr,
+        checkOutAt: nowIso,
+        workedMinutes: calc.workedMinutes,
+        workedHours: calc.workedHours,
+        workedLabel: calc.workedLabel,
+        requiredHours: calc.requiredHours,
+        status: calc.status,
         notes: notes || existing.notes || '',
+      });
+      await logAudit(req, 'STAFF_CHECK_OUT', 'attendance', existing.id, {
+        userName: req.user.name,
+        workedLabel: calc.workedLabel,
+        status: calc.status,
       });
       return res.json(updated);
     }
 
     if (existing) return res.json(existing);
 
+    const duty = getDutyConfig(restaurant);
     const record = await store.insert('attendance', {
       id: store.newId('att'),
       restaurantId: req.tenantId,
@@ -219,7 +271,13 @@ router.post('/attendance/self', async (req, res, next) => {
       role: req.user.role,
       date: today,
       checkIn: timeStr,
+      checkInAt: nowIso,
       checkOut: null,
+      checkOutAt: null,
+      workedMinutes: 0,
+      workedHours: 0,
+      workedLabel: '-',
+      requiredHours: duty.dutyHours,
       status: 'present',
       notes,
     });
@@ -238,8 +296,11 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
     const staffUser = await store.findOne('users', tenantFilter(req, { id: targetId }));
     if (!staffUser) return res.status(404).json({ error: 'Staff member not found' });
 
-    const targetDate = date || new Date().toISOString().slice(0, 10);
+    const nowIso = new Date().toISOString();
+    const targetDate = date || nowIso.slice(0, 10);
     const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    const restaurant = await store.findOne('restaurants', { id: staffUser.restaurantId || req.tenantId });
+    const duty = getDutyConfig(restaurant);
     const existing = await store.findOne('attendance', {
       restaurantId: staffUser.restaurantId || req.tenantId,
       userId: targetId,
@@ -248,9 +309,15 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
 
     if (action === 'check_out') {
       if (existing) {
+        const calc = calculateDutyResult(existing.checkInAt || existing.createdAt, nowIso, restaurant);
         const updated = await store.update('attendance', { id: existing.id }, {
           checkOut: timeStr,
-          status: existing.status === 'absent' ? 'present' : existing.status,
+          checkOutAt: nowIso,
+          workedMinutes: calc.workedMinutes,
+          workedHours: calc.workedHours,
+          workedLabel: calc.workedLabel,
+          requiredHours: calc.requiredHours,
+          status: calc.status,
           notes: notes || existing.notes || '',
         });
         return res.json(updated);
@@ -265,13 +332,17 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
         date: targetDate,
         checkIn: '-',
         checkOut: timeStr,
+        checkOutAt: nowIso,
+        workedHours: 0,
+        workedLabel: '-',
+        requiredHours: duty.dutyHours,
         status: 'present',
         notes,
       });
       return res.status(201).json(record);
     }
 
-    if (['absent', 'half_day', 'leave'].includes(action)) {
+    if (['absent', 'half_day', 'short_leave', 'leave'].includes(action)) {
       if (existing) {
         const updated = await store.update('attendance', { id: existing.id }, {
           status: action,
@@ -289,6 +360,9 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
         date: targetDate,
         checkIn: '-',
         checkOut: null,
+        workedHours: 0,
+        workedLabel: '-',
+        requiredHours: duty.dutyHours,
         status: action,
         notes,
       });
@@ -301,6 +375,7 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
       const updated = await store.update('attendance', { id: existing.id }, {
         status: 'present',
         checkIn: existing.checkIn && existing.checkIn !== '-' ? existing.checkIn : timeStr,
+        checkInAt: existing.checkInAt || nowIso,
         notes: notes || existing.notes || '',
       });
       return res.json(updated);
@@ -315,7 +390,12 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
       role: staffUser.role,
       date: targetDate,
       checkIn: timeStr,
+      checkInAt: nowIso,
       checkOut: null,
+      checkOutAt: null,
+      workedHours: 0,
+      workedLabel: '-',
+      requiredHours: duty.dutyHours,
       status: 'present',
       notes,
     });
@@ -449,3 +529,5 @@ router.delete('/payouts/:id', authorize('staff:write'), async (req, res, next) =
 });
 
 module.exports = router;
+module.exports.getDutyConfig = getDutyConfig;
+module.exports.calculateDutyResult = calculateDutyResult;

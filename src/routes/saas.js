@@ -116,13 +116,20 @@ router.put('/restaurants/:id', authorize('settings:write'), async (req, res, nex
     const allowed = [
       'name', 'legalName', 'gstNumber', 'fssaiNumber', 'phone', 'email', 'address',
       'defaultGstPercent', 'defaultServiceChargePercent', 'invoicePrefix',
+      'dutyHours', 'shortLeaveMinHours', 'halfDayMinHours',
     ];
     if (req.user.role === 'super_admin') {
       allowed.push('subscriptionPlan', 'subscriptionStatus', 'subscriptionRenewalDate');
     }
     const patch = {};
     for (const k of allowed) {
-      if (req.body[k] !== undefined) patch[k] = req.body[k];
+      if (req.body[k] !== undefined) {
+        if (['dutyHours', 'shortLeaveMinHours', 'halfDayMinHours', 'defaultGstPercent', 'defaultServiceChargePercent'].includes(k)) {
+          patch[k] = Number(req.body[k]);
+        } else {
+          patch[k] = req.body[k];
+        }
+      }
     }
     const updated = await store.update('restaurants', { id: targetId }, patch);
     if (!updated) return res.status(404).json({ error: 'Restaurant not found' });
