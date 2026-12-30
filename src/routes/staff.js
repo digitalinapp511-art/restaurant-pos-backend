@@ -40,14 +40,31 @@ router.get('/', authorize('staff:read'), async (req, res, next) => {
 // POST /api/staff
 router.post('/', authorize('staff:write'), async (req, res, next) => {
   try {
-    const { name, email, phone, role = 'waiter', password = 'password123', branchId } = req.body || {};
+    const { name, email, phone, role = 'waiter', password, branchId } = req.body || {};
     if (!name || !email) return res.status(400).json({ error: 'Name and email are required' });
+    if (!password || String(password).length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    }
     if (role === 'super_admin' && req.user.role !== 'super_admin') {
       return res.status(403).json({ error: 'Only super admin can assign super_admin role' });
     }
     const normalizedEmail = String(email).trim().toLowerCase();
     const existing = await store.findOne('users', { email: normalizedEmail });
     if (existing) return res.status(409).json({ error: 'Email already exists' });
+
+    if (req.user.role !== 'super_admin' && req.tenantId) {
+      const rest = await store.findOne('restaurants', { id: req.tenantId });
+      const plans = await store.find('subscriptions');
+      const plan = plans.find((p) => p.name === rest?.subscriptionPlan);
+      if (plan?.maxStaff) {
+        const existingUsers = await store.find('users', { restaurantId: req.tenantId });
+        if (existingUsers.length >= Number(plan.maxStaff)) {
+          return res.status(403).json({
+            error: `Plan limit reached: ${plan.name} allows up to ${plan.maxStaff} staff user(s).`,
+          });
+        }
+      }
+    }
 
     const user = await store.insert('users', {
       id: store.newId('usr'),
@@ -131,40 +148,174 @@ router.delete('/:id', authorize('staff:write'), async (req, res, next) => {
   }
 });
 
-// POST /api/staff/attendance
-router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
+// GET /api/staff/attendance/me (any logged-in staff checks their own attendance)
+router.get('/attendance/me', async (req, res, next) => {
   try {
-    const { userId, action = 'check_in' } = req.body || {};
-    const targetId = userId || req.user.id;
-    const staffUser = await store.findOne('users', tenantFilter(req, { id: targetId }));
-    if (!staffUser) return res.status(404).json({ error: 'Staff member not found' });
+    const records = await store.find('attendance', {
+      restaurantId: req.tenantId,
+      userId: req.user.id,
+    });
+    records.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const today = new Date().toISOString().slice(0, 10);
+    const todayRecord = records.find((r) => r.date === today) || null;
+    res.json({ today: todayRecord, history: records.slice(0, 30) });
+  } catch (err) {
+    next(err);
+  }
+});
 
+// GET /api/staff/attendance (admin/manager views attendance list, optional ?date=YYYY-MM-DD)
+router.get('/attendance', authorize('staff:read'), async (req, res, next) => {
+  try {
+    const filter = tenantFilter(req, {}, { includeBranch: true });
+    if (req.query.date) filter.date = String(req.query.date);
+    if (req.query.userId) filter.userId = String(req.query.userId);
+    const records = await store.find('attendance', filter);
+    records.sort((a, b) => `${b.date} ${b.checkIn || ''}`.localeCompare(`${a.date} ${a.checkIn || ''}`));
+    res.json(records);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/staff/attendance/self (any logged-in staff marks own check-in / check-out)
+router.post('/attendance/self', async (req, res, next) => {
+  try {
+    const { action = 'check_in', notes = '' } = req.body || {};
+    if (!['check_in', 'check_out'].includes(action)) {
+      return res.status(400).json({ error: 'action must be check_in or check_out' });
+    }
     const today = new Date().toISOString().slice(0, 10);
     const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
     const existing = await store.findOne('attendance', {
       restaurantId: req.tenantId,
-      userId: targetId,
+      userId: req.user.id,
       date: today,
     });
 
-    if (action === 'check_out' && existing) {
-      const updated = await store.update('attendance', { id: existing.id }, { checkOut: timeStr });
+    if (action === 'check_out') {
+      if (!existing) {
+        return res.status(400).json({ error: 'Please check in first before checking out.' });
+      }
+      const updated = await store.update('attendance', { id: existing.id }, {
+        checkOut: timeStr,
+        notes: notes || existing.notes || '',
+      });
       return res.json(updated);
     }
+
     if (existing) return res.json(existing);
 
     const record = await store.insert('attendance', {
       id: store.newId('att'),
       restaurantId: req.tenantId,
       branchId: req.branchId,
-      userId: staffUser.id,
-      userName: staffUser.name,
-      role: staffUser.role,
+      userId: req.user.id,
+      userName: req.user.name,
+      role: req.user.role,
       date: today,
       checkIn: timeStr,
       checkOut: null,
       status: 'present',
+      notes,
     });
+    await logAudit(req, 'STAFF_CHECK_IN', 'attendance', record.id, { userName: req.user.name, date: today });
+    res.status(201).json(record);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/staff/attendance (admin/manager marks any staff check_in | check_out | absent | half_day | leave)
+router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
+  try {
+    const { userId, action = 'check_in', date, notes = '' } = req.body || {};
+    const targetId = userId || req.user.id;
+    const staffUser = await store.findOne('users', tenantFilter(req, { id: targetId }));
+    if (!staffUser) return res.status(404).json({ error: 'Staff member not found' });
+
+    const targetDate = date || new Date().toISOString().slice(0, 10);
+    const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    const existing = await store.findOne('attendance', {
+      restaurantId: staffUser.restaurantId || req.tenantId,
+      userId: targetId,
+      date: targetDate,
+    });
+
+    if (action === 'check_out') {
+      if (existing) {
+        const updated = await store.update('attendance', { id: existing.id }, {
+          checkOut: timeStr,
+          status: existing.status === 'absent' ? 'present' : existing.status,
+          notes: notes || existing.notes || '',
+        });
+        return res.json(updated);
+      }
+      const record = await store.insert('attendance', {
+        id: store.newId('att'),
+        restaurantId: staffUser.restaurantId || req.tenantId,
+        branchId: staffUser.branchId || req.branchId,
+        userId: staffUser.id,
+        userName: staffUser.name,
+        role: staffUser.role,
+        date: targetDate,
+        checkIn: '-',
+        checkOut: timeStr,
+        status: 'present',
+        notes,
+      });
+      return res.status(201).json(record);
+    }
+
+    if (['absent', 'half_day', 'leave'].includes(action)) {
+      if (existing) {
+        const updated = await store.update('attendance', { id: existing.id }, {
+          status: action,
+          notes: notes || existing.notes || '',
+        });
+        return res.json(updated);
+      }
+      const record = await store.insert('attendance', {
+        id: store.newId('att'),
+        restaurantId: staffUser.restaurantId || req.tenantId,
+        branchId: staffUser.branchId || req.branchId,
+        userId: staffUser.id,
+        userName: staffUser.name,
+        role: staffUser.role,
+        date: targetDate,
+        checkIn: '-',
+        checkOut: null,
+        status: action,
+        notes,
+      });
+      await logAudit(req, `ATTENDANCE_${action.toUpperCase()}`, 'attendance', record.id, { userName: staffUser.name, date: targetDate });
+      return res.status(201).json(record);
+    }
+
+    // Default: check_in / present
+    if (existing) {
+      const updated = await store.update('attendance', { id: existing.id }, {
+        status: 'present',
+        checkIn: existing.checkIn && existing.checkIn !== '-' ? existing.checkIn : timeStr,
+        notes: notes || existing.notes || '',
+      });
+      return res.json(updated);
+    }
+
+    const record = await store.insert('attendance', {
+      id: store.newId('att'),
+      restaurantId: staffUser.restaurantId || req.tenantId,
+      branchId: staffUser.branchId || req.branchId,
+      userId: staffUser.id,
+      userName: staffUser.name,
+      role: staffUser.role,
+      date: targetDate,
+      checkIn: timeStr,
+      checkOut: null,
+      status: 'present',
+      notes,
+    });
+    await logAudit(req, 'ATTENDANCE_MARKED', 'attendance', record.id, { userName: staffUser.name, date: targetDate });
     res.status(201).json(record);
   } catch (err) {
     next(err);
