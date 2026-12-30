@@ -175,7 +175,11 @@ function requireRoles(...roles) {
 function tenantFilter(req, extra = {}, { includeBranch = false } = {}) {
   const query = { ...extra };
   if (req.tenantId) query.restaurantId = req.tenantId;
-  if (includeBranch && req.branchId) query.branchId = req.branchId;
+  // Include branch-wide records (branchId null/missing) so staff created in Admin Web
+  // always see tables, orders, KOTs, and bills created for their restaurant.
+  if (includeBranch && req.branchId) {
+    query.branchId = { $in: [req.branchId, null, undefined] };
+  }
   return query;
 }
 
