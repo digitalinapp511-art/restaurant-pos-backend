@@ -232,10 +232,30 @@ router.delete('/branches/:id', requireRoles('super_admin', 'owner'), async (req,
 });
 
 // GET /api/saas/subscriptions
+// Super Admin sees all plans; restaurants see ONLY their own assigned plan.
 router.get('/subscriptions', async (req, res, next) => {
   try {
     const plans = await store.find('subscriptions');
-    res.json(plans);
+    if (req.user.role === 'super_admin') {
+      return res.json(plans);
+    }
+    if (!req.tenantId) return res.json([]);
+    const restaurant = await store.findOne('restaurants', { id: req.tenantId });
+    if (!restaurant?.subscriptionPlan) return res.json([]);
+    const targetPlan = String(restaurant.subscriptionPlan).trim().toLowerCase();
+    const matched = plans.filter(
+      (p) => String(p.name || '').trim().toLowerCase() === targetPlan
+    );
+    if (matched.length > 0) return res.json(matched);
+    // Fallback single summary object if assigned plan name wasn't found in plans table
+    res.json([{
+      id: `assigned_${restaurant.id}`,
+      name: restaurant.subscriptionPlan,
+      priceMonthly: 0,
+      maxBranches: 1,
+      maxStaff: 10,
+      features: ['Assigned by Admin'],
+    }]);
   } catch (err) {
     next(err);
   }
