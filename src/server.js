@@ -34,12 +34,24 @@ async function start() {
   app.set('io', io);
 
   const jwt = require('jsonwebtoken');
+  const { checkRestaurantAccess } = require('./middleware/auth');
 
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     try {
       const token = socket.handshake.auth?.token || socket.handshake.query?.token;
       if (!token) return next(new Error('Authentication required'));
       const decoded = jwt.verify(String(token), env.jwtSecret);
+      const user = await store.findOne('users', { id: decoded.sub });
+      if (!user || user.active === false) {
+        return next(new Error('User inactive or not found'));
+      }
+      if (user.role !== 'super_admin') {
+        const rest = user.restaurantId
+          ? await store.findOne('restaurants', { id: user.restaurantId })
+          : null;
+        const access = checkRestaurantAccess(rest, user.role);
+        if (!access.allowed) return next(new Error(access.reason));
+      }
       socket.user = decoded;
       next();
     } catch {

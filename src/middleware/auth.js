@@ -79,6 +79,40 @@ function signToken(user) {
   );
 }
 
+function checkRestaurantAccess(restaurant, role) {
+  if (role === 'super_admin') return { allowed: true };
+  if (!restaurant) {
+    return {
+      allowed: false,
+      reason: 'Restaurant account has been deleted or deactivated. Please contact your administrator.',
+    };
+  }
+  const status = String(restaurant.subscriptionStatus || 'active').toLowerCase();
+  if (status === 'suspended' || status === 'cancelled' || status === 'inactive') {
+    return {
+      allowed: false,
+      reason: `Restaurant account is ${status}. Please contact your administrator.`,
+    };
+  }
+  if (status === 'expired') {
+    return {
+      allowed: false,
+      reason: 'Your restaurant subscription plan has expired. Please renew your plan to continue.',
+    };
+  }
+  const renewalDate = restaurant.subscriptionRenewalDate ? String(restaurant.subscriptionRenewalDate).slice(0, 10) : '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(renewalDate)) {
+    const today = new Date().toISOString().slice(0, 10);
+    if (renewalDate < today) {
+      return {
+        allowed: false,
+        reason: `Your restaurant subscription plan expired on ${renewalDate}. Please renew your plan to continue.`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 async function authenticate(req, res, next) {
   try {
     const header = req.headers.authorization || '';
@@ -102,13 +136,12 @@ async function authenticate(req, res, next) {
       req.branchId = req.headers['x-branch-id'] || req.query.branchId || null;
     } else {
       req.tenantId = safeUser.restaurantId;
-      if (safeUser.restaurantId) {
-        const rest = await store.findOne('restaurants', { id: safeUser.restaurantId });
-        if (rest && rest.subscriptionStatus === 'suspended') {
-          return res.status(403).json({
-            error: 'Restaurant account is suspended. Please contact your SaaS administrator.',
-          });
-        }
+      const rest = safeUser.restaurantId
+        ? await store.findOne('restaurants', { id: safeUser.restaurantId })
+        : null;
+      const access = checkRestaurantAccess(rest, safeUser.role);
+      if (!access.allowed) {
+        return res.status(403).json({ error: access.reason });
       }
       req.branchId =
         safeUser.role === 'owner'
@@ -149,6 +182,7 @@ function tenantFilter(req, extra = {}, { includeBranch = false } = {}) {
 module.exports = {
   ROLE_PERMISSIONS,
   hasPermission,
+  checkRestaurantAccess,
   signToken,
   authenticate,
   authorize,

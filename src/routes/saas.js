@@ -133,13 +133,29 @@ router.put('/restaurants/:id', authorize('settings:write'), async (req, res, nex
   }
 });
 
-// DELETE /api/saas/restaurants/:id (Super Admin only)
+// DELETE /api/saas/restaurants/:id (Super Admin only — also locks all staff logins & branches)
 router.delete('/restaurants/:id', requireRoles('super_admin'), async (req, res, next) => {
   try {
-    const ok = await store.remove('restaurants', { id: req.params.id });
+    const restId = req.params.id;
+    const ok = await store.remove('restaurants', { id: restId });
     if (!ok) return res.status(404).json({ error: 'Restaurant not found' });
-    await logAudit(req, 'RESTAURANT_DELETED', 'restaurants', req.params.id, {});
-    res.json({ deleted: true });
+
+    // Disable all staff/owner logins and branches of this deleted restaurant (never disable super_admin)
+    const users = await store.find('users', { restaurantId: restId });
+    let disabledUsers = 0;
+    for (const u of users) {
+      if (u.role !== 'super_admin') {
+        await store.update('users', { id: u.id }, { active: false });
+        disabledUsers += 1;
+      }
+    }
+    const branches = await store.find('branches', { restaurantId: restId });
+    for (const b of branches) {
+      await store.update('branches', { id: b.id }, { active: false });
+    }
+
+    await logAudit(req, 'RESTAURANT_DELETED', 'restaurants', restId, { disabledUsers });
+    res.json({ deleted: true, disabledUsers });
   } catch (err) {
     next(err);
   }

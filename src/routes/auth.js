@@ -1,7 +1,7 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { store } = require('../db/store');
-const { signToken, authenticate, ROLE_PERMISSIONS } = require('../middleware/auth');
+const { signToken, authenticate, checkRestaurantAccess, ROLE_PERMISSIONS } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
 
 const router = express.Router();
@@ -25,10 +25,9 @@ router.post('/login', async (req, res, next) => {
     const restaurant = user.restaurantId
       ? await store.findOne('restaurants', { id: user.restaurantId })
       : null;
-    if (user.role !== 'super_admin' && restaurant?.subscriptionStatus === 'suspended') {
-      return res.status(403).json({
-        error: 'Restaurant account is suspended. Please contact your SaaS administrator.',
-      });
+    const access = checkRestaurantAccess(restaurant, user.role);
+    if (!access.allowed) {
+      return res.status(403).json({ error: access.reason });
     }
 
     const token = signToken(user);
