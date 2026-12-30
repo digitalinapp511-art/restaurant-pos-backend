@@ -13,7 +13,10 @@ router.get('/', authorize('staff:read'), async (req, res, next) => {
   try {
     const users = await store.find('users', tenantFilter(req));
     const safeUsers = users.map(({ passwordHash, ...rest }) => rest);
-    const attendance = await store.find('attendance', tenantFilter(req, {}, { includeBranch: true }));
+    const attendance = await store.find('attendance', tenantFilter(req));
+    attendance.sort((a, b) => `${b.date} ${b.checkIn || ''}`.localeCompare(`${a.date} ${a.checkIn || ''}`));
+    const payouts = await store.find('payouts', tenantFilter(req));
+    payouts.sort((a, b) => String(b.createdAt || b.date).localeCompare(String(a.createdAt || a.date)));
     const invoices = await store.find('invoices', tenantFilter(req, {}, { includeBranch: true }));
     const logs = await store.find('audit_logs', tenantFilter(req));
     logs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
@@ -29,6 +32,7 @@ router.get('/', authorize('staff:read'), async (req, res, next) => {
     res.json({
       staff: safeUsers,
       attendance,
+      payouts,
       cashierSales: Object.values(cashierSalesMap),
       auditLogs: logs.slice(0, 40),
     });
@@ -317,6 +321,128 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
     });
     await logAudit(req, 'ATTENDANCE_MARKED', 'attendance', record.id, { userName: staffUser.name, date: targetDate });
     res.status(201).json(record);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/staff/payouts/me (any logged-in staff views ONLY their own payouts)
+router.get('/payouts/me', async (req, res, next) => {
+  try {
+    const payouts = await store.find('payouts', {
+      restaurantId: req.tenantId,
+      userId: req.user.id,
+    });
+    payouts.sort((a, b) => String(b.createdAt || b.date).localeCompare(String(a.createdAt || a.date)));
+    res.json(payouts);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/staff/payouts (strictly scoped to THIS restaurant)
+router.get('/payouts', authorize('staff:read'), async (req, res, next) => {
+  try {
+    const filter = tenantFilter(req);
+    if (req.query.userId) filter.userId = String(req.query.userId);
+    if (req.query.month) filter.month = String(req.query.month);
+    const payouts = await store.find('payouts', filter);
+    payouts.sort((a, b) => String(b.createdAt || b.date).localeCompare(String(a.createdAt || a.date)));
+    res.json(payouts);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/staff/payouts (record salary / advance / bonus / tip payout for staff of THIS restaurant)
+router.post('/payouts', authorize('staff:write'), async (req, res, next) => {
+  try {
+    const {
+      userId,
+      amount,
+      type = 'salary',
+      method = 'cash',
+      month,
+      date,
+      reference = '',
+      notes = '',
+      addToExpenses = true,
+    } = req.body || {};
+
+    if (!userId || amount === undefined || Number(amount) <= 0) {
+      return res.status(400).json({ error: 'Staff member and positive amount are required' });
+    }
+    if (!['salary', 'advance', 'bonus', 'tip', 'deduction'].includes(type)) {
+      return res.status(400).json({ error: 'Invalid payout type' });
+    }
+
+    const staffUser = await store.findOne('users', tenantFilter(req, { id: userId }));
+    if (!staffUser) {
+      return res.status(404).json({ error: 'Staff member not found in this restaurant' });
+    }
+
+    const payDate = date || new Date().toISOString().slice(0, 10);
+    const payMonth = month || payDate.slice(0, 7);
+    const payAmount = round2(Number(amount));
+
+    const payout = await store.insert('payouts', {
+      id: store.newId('pout'),
+      restaurantId: staffUser.restaurantId || req.tenantId,
+      branchId: staffUser.branchId || req.branchId,
+      userId: staffUser.id,
+      userName: staffUser.name,
+      role: staffUser.role,
+      amount: payAmount,
+      type,
+      method,
+      month: payMonth,
+      date: payDate,
+      reference,
+      notes,
+      paidBy: req.user.name,
+      status: 'paid',
+    });
+
+    // Optionally mirror into restaurant expenses so P&L profit reflects staff payouts
+    if (addToExpenses && type !== 'deduction') {
+      await store.insert('expenses', {
+        id: store.newId('exp'),
+        restaurantId: payout.restaurantId,
+        branchId: payout.branchId,
+        title: `Staff ${type.toUpperCase()} - ${staffUser.name} (${payMonth})`,
+        category: 'Staff Payout',
+        amount: payAmount,
+        date: payDate,
+        notes: notes || `Paid via ${String(method).toUpperCase()}`,
+        payoutId: payout.id,
+      });
+    }
+
+    await logAudit(req, 'STAFF_PAYOUT_RECORDED', 'payouts', payout.id, {
+      userName: staffUser.name,
+      type,
+      amount: payAmount,
+      method,
+    });
+    res.status(201).json(payout);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/staff/payouts/:id
+router.delete('/payouts/:id', authorize('staff:write'), async (req, res, next) => {
+  try {
+    const existing = await store.findOne('payouts', tenantFilter(req, { id: req.params.id }));
+    if (!existing) return res.status(404).json({ error: 'Payout not found' });
+    await store.remove('payouts', { id: existing.id });
+    // Remove mirrored expense if it exists
+    const linkedExp = await store.findOne('expenses', { payoutId: existing.id, restaurantId: existing.restaurantId });
+    if (linkedExp) {
+      await store.remove('expenses', { id: linkedExp.id });
+    }
+    await logAudit(req, 'STAFF_PAYOUT_DELETED', 'payouts', existing.id, { userName: existing.userName, amount: existing.amount });
+    res.json({ deleted: true });
   } catch (err) {
     next(err);
   }

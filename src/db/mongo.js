@@ -19,6 +19,7 @@ const collections = [
   'purchases',
   'expenses',
   'attendance',
+  'payouts',
   'subscriptions',
   'audit_logs',
 ];
