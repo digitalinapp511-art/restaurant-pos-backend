@@ -1,0 +1,84 @@
+const http = require('http');
+const express = require('express');
+const cors = require('cors');
+const { Server } = require('socket.io');
+const env = require('./config/env');
+const { store } = require('./db/store');
+
+const authRoutes = require('./routes/auth');
+const saasRoutes = require('./routes/saas');
+const menuRoutes = require('./routes/menu');
+const tablesRoutes = require('./routes/tables');
+const ordersRoutes = require('./routes/orders');
+const kotRoutes = require('./routes/kot');
+const billingRoutes = require('./routes/billing');
+const paymentsRoutes = require('./routes/payments');
+const customersRoutes = require('./routes/customers');
+const inventoryRoutes = require('./routes/inventory');
+const staffRoutes = require('./routes/staff');
+const reportsRoutes = require('./routes/reports');
+const dashboardRoutes = require('./routes/dashboard');
+const syncRoutes = require('./routes/sync');
+
+async function start() {
+  await store.init();
+
+  const app = express();
+  const server = http.createServer(app);
+  const io = new Server(server, {
+    cors: { origin: env.corsOrigin, methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
+  });
+  app.set('io', io);
+
+  io.on('connection', (socket) => {
+    socket.on('join:tenant', (restaurantId) => {
+      if (restaurantId) socket.join(restaurantId);
+    });
+  });
+
+  app.use(cors({ origin: env.corsOrigin }));
+  app.use(express.json({ limit: '5mb' }));
+
+  app.get('/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      service: 'Digital In App - Restaurant POS & Billing SaaS API',
+      dbMode: store.mode,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.use('/api/auth', authRoutes);
+  app.use('/api/saas', saasRoutes);
+  app.use('/api/menu', menuRoutes);
+  app.use('/api/tables', tablesRoutes);
+  app.use('/api/orders', ordersRoutes);
+  app.use('/api/kot', kotRoutes);
+  app.use('/api/billing', billingRoutes);
+  app.use('/api/payments', paymentsRoutes);
+  app.use('/api/customers', customersRoutes);
+  app.use('/api/inventory', inventoryRoutes);
+  app.use('/api/staff', staffRoutes);
+  app.use('/api/reports', reportsRoutes);
+  app.use('/api/dashboard', dashboardRoutes);
+  app.use('/api/sync', syncRoutes);
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'Endpoint not found' });
+  });
+
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, _req, res, _next) => {
+    console.error('[API Error]', err);
+    res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
+  });
+
+  server.listen(env.port, () => {
+    console.log(`[API] Restaurant POS SaaS Server running on http://localhost:${env.port} (DB: ${store.mode})`);
+  });
+}
+
+start().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});
