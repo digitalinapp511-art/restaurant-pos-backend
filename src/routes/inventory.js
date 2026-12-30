@@ -2,9 +2,11 @@ const express = require('express');
 const { store } = require('../db/store');
 const { authenticate, authorize, tenantFilter } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
+const { requirePlanFeature } = require('../utils/planFeatures');
 
 const router = express.Router();
 router.use(authenticate);
+router.use(requirePlanFeature('inventory'));
 
 // GET /api/inventory
 router.get('/', authorize('inventory:read'), async (req, res, next) => {

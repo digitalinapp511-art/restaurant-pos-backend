@@ -4,6 +4,7 @@ const { store } = require('../db/store');
 const { authenticate, authorize, tenantFilter } = require('../middleware/auth');
 const { round2 } = require('../utils/invoice');
 const { logAudit } = require('../utils/audit');
+const { findMatchingPlan, requirePlanFeature } = require('../utils/planFeatures');
 
 const router = express.Router();
 router.use(authenticate);
@@ -95,14 +96,13 @@ router.post('/', authorize('staff:write'), async (req, res, next) => {
     if (req.user.role !== 'super_admin' && req.tenantId) {
       const rest = await store.findOne('restaurants', { id: req.tenantId });
       const plans = await store.find('subscriptions');
-      const plan = plans.find((p) => p.name === rest?.subscriptionPlan);
-      if (plan?.maxStaff) {
-        const existingUsers = await store.find('users', { restaurantId: req.tenantId });
-        if (existingUsers.length >= Number(plan.maxStaff)) {
-          return res.status(403).json({
-            error: `Plan limit reached: ${plan.name} allows up to ${plan.maxStaff} staff user(s).`,
-          });
-        }
+      const plan = findMatchingPlan(plans, rest?.subscriptionPlan);
+      const maxStaff = Number(plan?.maxStaff || (String(rest?.subscriptionPlan || '').toLowerCase().includes('enterprise') ? 200 : String(rest?.subscriptionPlan || '').toLowerCase().includes('pro') ? 25 : 5));
+      const existingUsers = await store.find('users', { restaurantId: req.tenantId });
+      if (existingUsers.length >= maxStaff) {
+        return res.status(403).json({
+          error: `Plan limit reached: ${plan?.name || rest?.subscriptionPlan || 'Starter'} allows up to ${maxStaff} staff user(s).`,
+        });
       }
     }
 
@@ -189,7 +189,7 @@ router.delete('/:id', authorize('staff:write'), async (req, res, next) => {
 });
 
 // GET /api/staff/attendance/me (any logged-in staff checks their own attendance)
-router.get('/attendance/me', async (req, res, next) => {
+router.get('/attendance/me', requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const records = await store.find('attendance', {
       restaurantId: req.tenantId,
@@ -206,7 +206,7 @@ router.get('/attendance/me', async (req, res, next) => {
 });
 
 // GET /api/staff/attendance (admin/manager views attendance list, optional ?date=YYYY-MM-DD)
-router.get('/attendance', authorize('staff:read'), async (req, res, next) => {
+router.get('/attendance', authorize('staff:read'), requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const filter = tenantFilter(req, {}, { includeBranch: true });
     if (req.query.date) filter.date = String(req.query.date);
@@ -220,7 +220,7 @@ router.get('/attendance', authorize('staff:read'), async (req, res, next) => {
 });
 
 // POST /api/staff/attendance/self (any logged-in staff marks own check-in / check-out)
-router.post('/attendance/self', async (req, res, next) => {
+router.post('/attendance/self', requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const { action = 'check_in', notes = '' } = req.body || {};
     if (!['check_in', 'check_out'].includes(action)) {
@@ -289,7 +289,7 @@ router.post('/attendance/self', async (req, res, next) => {
 });
 
 // POST /api/staff/attendance (admin/manager marks any staff check_in | check_out | absent | half_day | leave)
-router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
+router.post('/attendance', authorize('staff:read'), requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const { userId, action = 'check_in', date, notes = '' } = req.body || {};
     const targetId = userId || req.user.id;
@@ -407,7 +407,7 @@ router.post('/attendance', authorize('staff:read'), async (req, res, next) => {
 });
 
 // GET /api/staff/payouts/me (any logged-in staff views ONLY their own payouts)
-router.get('/payouts/me', async (req, res, next) => {
+router.get('/payouts/me', requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const payouts = await store.find('payouts', {
       restaurantId: req.tenantId,
@@ -421,7 +421,7 @@ router.get('/payouts/me', async (req, res, next) => {
 });
 
 // GET /api/staff/payouts (strictly scoped to THIS restaurant)
-router.get('/payouts', authorize('staff:read'), async (req, res, next) => {
+router.get('/payouts', authorize('staff:read'), requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const filter = tenantFilter(req);
     if (req.query.userId) filter.userId = String(req.query.userId);
@@ -435,7 +435,7 @@ router.get('/payouts', authorize('staff:read'), async (req, res, next) => {
 });
 
 // POST /api/staff/payouts (record salary / advance / bonus / tip payout for staff of THIS restaurant)
-router.post('/payouts', authorize('staff:write'), async (req, res, next) => {
+router.post('/payouts', authorize('staff:write'), requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const {
       userId,
@@ -511,7 +511,7 @@ router.post('/payouts', authorize('staff:write'), async (req, res, next) => {
 });
 
 // DELETE /api/staff/payouts/:id
-router.delete('/payouts/:id', authorize('staff:write'), async (req, res, next) => {
+router.delete('/payouts/:id', authorize('staff:write'), requirePlanFeature('attendance_payouts'), async (req, res, next) => {
   try {
     const existing = await store.findOne('payouts', tenantFilter(req, { id: req.params.id }));
     if (!existing) return res.status(404).json({ error: 'Payout not found' });

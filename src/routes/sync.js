@@ -2,9 +2,11 @@ const express = require('express');
 const { store } = require('../db/store');
 const { authenticate, tenantFilter } = require('../middleware/auth');
 const { calculateInvoiceTotals, nextInvoiceNumber, nextKotNumber } = require('../utils/invoice');
+const { requirePlanFeature } = require('../utils/planFeatures');
 
 const router = express.Router();
 router.use(authenticate);
+router.use(requirePlanFeature('offline_sync'));
 
 // POST /api/sync (reconcile offline-created orders & invoices idempotently)
 router.post('/', async (req, res, next) => {

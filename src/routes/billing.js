@@ -3,6 +3,7 @@ const { store } = require('../db/store');
 const { authenticate, authorize, tenantFilter } = require('../middleware/auth');
 const { calculateInvoiceTotals, nextInvoiceNumber, round2 } = require('../utils/invoice');
 const { logAudit } = require('../utils/audit');
+const { findMatchingPlan, resolveFeatureFlags } = require('../utils/planFeatures');
 
 const router = express.Router();
 router.use(authenticate);
@@ -140,12 +141,15 @@ router.post('/', authorize('billing:write'), async (req, res, next) => {
       });
     }
 
-    // Update customer loyalty points (1 point per ₹25 spent)
+    // Update customer loyalty points (1 point per ₹25 spent) — only if plan includes loyalty
     const cid = invoice.customerId;
     if (cid) {
       const cust = await store.findOne('customers', tenantFilter(req, { id: cid }));
       if (cust) {
-        const earned = Math.floor(totals.grandTotal / 25);
+        const plans = await store.find('subscriptions');
+        const planDoc = findMatchingPlan(plans, restaurant?.subscriptionPlan);
+        const flags = resolveFeatureFlags(restaurant?.subscriptionPlan, planDoc);
+        const earned = flags.loyalty ? Math.floor(totals.grandTotal / 25) : 0;
         await store.update('customers', { id: cid }, {
           loyaltyPoints: (cust.loyaltyPoints || 0) + earned,
           totalVisits: (cust.totalVisits || 0) + 1,

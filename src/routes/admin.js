@@ -4,6 +4,7 @@ const { store } = require('../db/store');
 const { authenticate, requireRoles, ROLE_PERMISSIONS } = require('../middleware/auth');
 const { round2 } = require('../utils/invoice');
 const { logAudit } = require('../utils/audit');
+const { findMatchingPlan, requirePlanFeature } = require('../utils/planFeatures');
 
 const router = express.Router();
 router.use(authenticate);
@@ -137,14 +138,13 @@ router.post('/users', async (req, res, next) => {
     if (req.user.role !== 'super_admin' && targetRest) {
       const rest = await store.findOne('restaurants', { id: targetRest });
       const plans = await store.find('subscriptions');
-      const plan = plans.find((p) => p.name === rest?.subscriptionPlan);
-      if (plan?.maxStaff) {
-        const existingUsers = await store.find('users', { restaurantId: targetRest });
-        if (existingUsers.length >= Number(plan.maxStaff)) {
-          return res.status(403).json({
-            error: `Plan limit reached: ${plan.name} allows up to ${plan.maxStaff} staff user(s). Please upgrade.`,
-          });
-        }
+      const plan = findMatchingPlan(plans, rest?.subscriptionPlan);
+      const maxStaff = Number(plan?.maxStaff || (String(rest?.subscriptionPlan || '').toLowerCase().includes('enterprise') ? 200 : String(rest?.subscriptionPlan || '').toLowerCase().includes('pro') ? 25 : 5));
+      const existingUsers = await store.find('users', { restaurantId: targetRest });
+      if (existingUsers.length >= maxStaff) {
+        return res.status(403).json({
+          error: `Plan limit reached: ${plan?.name || rest?.subscriptionPlan || 'Starter'} allows up to ${maxStaff} staff user(s). Please upgrade.`,
+        });
       }
     }
 
@@ -245,8 +245,8 @@ router.delete('/users/:id', async (req, res, next) => {
   }
 });
 
-// GET /api/admin/audit-logs
-router.get('/audit-logs', async (req, res, next) => {
+// GET /api/admin/audit-logs (requires audit_logs plan feature for non-super-admin)
+router.get('/audit-logs', requirePlanFeature('audit_logs'), async (req, res, next) => {
   try {
     const isSuper = req.user.role === 'super_admin';
     const filter = isSuper && req.query.all === 'true'

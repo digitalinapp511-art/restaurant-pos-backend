@@ -2,6 +2,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const { store } = require('../db/store');
 const { signToken, authenticate, checkRestaurantAccess, ROLE_PERMISSIONS } = require('../middleware/auth');
+const { attachPlanMeta } = require('../utils/planFeatures');
 const { logAudit } = require('../utils/audit');
 
 const router = express.Router();
@@ -47,7 +48,7 @@ router.post('/login', async (req, res, next) => {
         ...safeUser,
         permissions: ROLE_PERMISSIONS[safeUser.role] || [],
       },
-      restaurant,
+      restaurant: await attachPlanMeta(restaurant),
       branches,
     });
   } catch (err) {
@@ -136,7 +137,7 @@ router.get('/me', authenticate, async (req, res, next) => {
         ...req.user,
         permissions: ROLE_PERMISSIONS[req.user.role] || [],
       },
-      restaurant,
+      restaurant: await attachPlanMeta(restaurant),
       branches,
     });
   } catch (err) {

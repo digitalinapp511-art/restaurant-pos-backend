@@ -3,6 +3,12 @@ const bcrypt = require('bcryptjs');
 const { store } = require('../db/store');
 const { authenticate, requireRoles, authorize } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
+const {
+  PLAN_FEATURE_CATALOG,
+  attachPlanMeta,
+  findMatchingPlan,
+  resolveFeatureFlags,
+} = require('../utils/planFeatures');
 
 const router = express.Router();
 router.use(authenticate);
@@ -12,10 +18,12 @@ router.get('/restaurants', async (req, res, next) => {
   try {
     if (req.user.role === 'super_admin') {
       const list = await store.find('restaurants');
-      return res.json(list);
+      const enriched = await Promise.all(list.map((r) => attachPlanMeta(r)));
+      return res.json(enriched);
     }
     const own = await store.find('restaurants', { id: req.tenantId });
-    res.json(own);
+    const enriched = await Promise.all(own.map((r) => attachPlanMeta(r)));
+    res.json(enriched);
   } catch (err) {
     next(err);
   }
@@ -35,7 +43,7 @@ router.post('/restaurants', requireRoles('super_admin'), async (req, res, next) 
       defaultGstPercent = 5,
       defaultServiceChargePercent = 0,
       invoicePrefix,
-      subscriptionPlan = 'Pro',
+      subscriptionPlan = 'Pro SaaS',
       subscriptionStatus = 'active',
       subscriptionRenewalDate,
       ownerName,
@@ -192,14 +200,13 @@ router.post('/branches', requireRoles('super_admin', 'owner'), async (req, res, 
     if (req.user.role !== 'super_admin') {
       const rest = await store.findOne('restaurants', { id: targetTenant });
       const plans = await store.find('subscriptions');
-      const plan = plans.find((p) => p.name === rest?.subscriptionPlan);
-      if (plan?.maxBranches) {
-        const existingBranches = await store.find('branches', { restaurantId: targetTenant });
-        if (existingBranches.length >= Number(plan.maxBranches)) {
-          return res.status(403).json({
-            error: `Plan limit reached: ${plan.name} allows up to ${plan.maxBranches} branch(es). Please upgrade.`,
-          });
-        }
+      const plan = findMatchingPlan(plans, rest?.subscriptionPlan);
+      const maxBranches = Number(plan?.maxBranches || (String(rest?.subscriptionPlan || '').toLowerCase().includes('enterprise') ? 50 : String(rest?.subscriptionPlan || '').toLowerCase().includes('pro') ? 5 : 1));
+      const existingBranches = await store.find('branches', { restaurantId: targetTenant });
+      if (existingBranches.length >= maxBranches) {
+        return res.status(403).json({
+          error: `Plan limit reached: ${plan?.name || rest?.subscriptionPlan || 'Starter'} allows up to ${maxBranches} branch(es). Please upgrade.`,
+        });
       }
     }
     const branch = await store.insert('branches', {
@@ -254,30 +261,36 @@ router.delete('/branches/:id', requireRoles('super_admin', 'owner'), async (req,
   }
 });
 
+// GET /api/saas/feature-catalog (list of toggleable plan features)
+router.get('/feature-catalog', (_req, res) => {
+  res.json(PLAN_FEATURE_CATALOG);
+});
+
 // GET /api/saas/subscriptions
 // Super Admin sees all plans; restaurants see ONLY their own assigned plan.
 router.get('/subscriptions', async (req, res, next) => {
   try {
     const plans = await store.find('subscriptions');
+    const enrichedPlans = plans.map((p) => ({
+      ...p,
+      featureFlags: resolveFeatureFlags(p.name, p),
+    }));
     if (req.user.role === 'super_admin') {
-      return res.json(plans);
+      return res.json(enrichedPlans);
     }
     if (!req.tenantId) return res.json([]);
     const restaurant = await store.findOne('restaurants', { id: req.tenantId });
     if (!restaurant?.subscriptionPlan) return res.json([]);
-    const targetPlan = String(restaurant.subscriptionPlan).trim().toLowerCase();
-    const matched = plans.filter(
-      (p) => String(p.name || '').trim().toLowerCase() === targetPlan
-    );
-    if (matched.length > 0) return res.json(matched);
-    // Fallback single summary object if assigned plan name wasn't found in plans table
+    const matchedPlan = findMatchingPlan(enrichedPlans, restaurant.subscriptionPlan);
+    if (matchedPlan) return res.json([matchedPlan]);
     res.json([{
       id: `assigned_${restaurant.id}`,
       name: restaurant.subscriptionPlan,
       priceMonthly: 0,
       maxBranches: 1,
-      maxStaff: 10,
+      maxStaff: 5,
       features: ['Assigned by Admin'],
+      featureFlags: resolveFeatureFlags(restaurant.subscriptionPlan, null),
     }]);
   } catch (err) {
     next(err);
@@ -287,7 +300,7 @@ router.get('/subscriptions', async (req, res, next) => {
 // POST /api/saas/subscriptions (Super Admin only)
 router.post('/subscriptions', requireRoles('super_admin'), async (req, res, next) => {
   try {
-    const { name, priceMonthly, maxBranches = 1, maxStaff = 10, features = [] } = req.body || {};
+    const { name, priceMonthly, maxBranches = 1, maxStaff = 10, features = [], featureFlags } = req.body || {};
     if (!name || priceMonthly === undefined) {
       return res.status(400).json({ error: 'Plan name and priceMonthly are required' });
     }
@@ -298,6 +311,7 @@ router.post('/subscriptions', requireRoles('super_admin'), async (req, res, next
       maxBranches: Number(maxBranches),
       maxStaff: Number(maxStaff),
       features: Array.isArray(features) ? features : String(features).split(',').map((s) => s.trim()).filter(Boolean),
+      featureFlags: resolveFeatureFlags(name, { name, featureFlags }),
     });
     await logAudit(req, 'PLAN_CREATED', 'subscriptions', plan.id, { name: plan.name });
     res.status(201).json(plan);
@@ -310,13 +324,15 @@ router.post('/subscriptions', requireRoles('super_admin'), async (req, res, next
 router.put('/subscriptions/:id', requireRoles('super_admin'), async (req, res, next) => {
   try {
     const patch = {};
-    for (const k of ['name', 'priceMonthly', 'maxBranches', 'maxStaff', 'features']) {
+    for (const k of ['name', 'priceMonthly', 'maxBranches', 'maxStaff', 'features', 'featureFlags']) {
       if (req.body[k] !== undefined) {
         if (['priceMonthly', 'maxBranches', 'maxStaff'].includes(k)) patch[k] = Number(req.body[k]);
         else if (k === 'features') {
           patch[k] = Array.isArray(req.body[k])
             ? req.body[k]
             : String(req.body[k]).split(',').map((s) => s.trim()).filter(Boolean);
+        } else if (k === 'featureFlags' && req.body[k] && typeof req.body[k] === 'object') {
+          patch[k] = req.body[k];
         } else patch[k] = req.body[k];
       }
     }
