@@ -1,3 +1,5 @@
+const path = require('path');
+const fs = require('fs');
 const http = require('http');
 const express = require('express');
 const cors = require('cors');
@@ -6,6 +8,7 @@ const env = require('./config/env');
 const { store } = require('./db/store');
 
 const authRoutes = require('./routes/auth');
+const adminRoutes = require('./routes/admin');
 const saasRoutes = require('./routes/saas');
 const menuRoutes = require('./routes/menu');
 const tablesRoutes = require('./routes/tables');
@@ -49,6 +52,7 @@ async function start() {
   });
 
   app.use('/api/auth', authRoutes);
+  app.use('/api/admin', adminRoutes);
   app.use('/api/saas', saasRoutes);
   app.use('/api/menu', menuRoutes);
   app.use('/api/tables', tablesRoutes);
@@ -62,6 +66,27 @@ async function start() {
   app.use('/api/reports', reportsRoutes);
   app.use('/api/dashboard', dashboardRoutes);
   app.use('/api/sync', syncRoutes);
+
+  // Serve built Admin Web SPA at /admin
+  const adminDist = path.resolve(__dirname, '../public/admin');
+  if (fs.existsSync(adminDist)) {
+    app.use('/admin', express.static(adminDist));
+    app.get(/^\/admin(\/.*)?$/, (_req, res) => {
+      res.sendFile(path.join(adminDist, 'index.html'));
+    });
+  }
+
+  app.get('/', (_req, res) => {
+    if (fs.existsSync(adminDist)) {
+      return res.redirect('/admin/');
+    }
+    res.json({
+      status: 'ok',
+      service: 'Digital In App - Restaurant POS & Billing SaaS API',
+      health: '/health',
+      admin: '/admin/',
+    });
+  });
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'Endpoint not found' });

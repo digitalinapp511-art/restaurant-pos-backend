@@ -36,6 +36,34 @@ router.post('/categories', authorize('menu:write'), async (req, res, next) => {
   }
 });
 
+// PUT /api/menu/categories/:id
+router.put('/categories/:id', authorize('menu:write'), async (req, res, next) => {
+  try {
+    const patch = {};
+    for (const k of ['name', 'icon', 'sortOrder']) {
+      if (req.body[k] !== undefined) patch[k] = k === 'sortOrder' ? Number(req.body[k]) : req.body[k];
+    }
+    const updated = await store.update('categories', tenantFilter(req, { id: req.params.id }), patch);
+    if (!updated) return res.status(404).json({ error: 'Category not found' });
+    await logAudit(req, 'CATEGORY_UPDATED', 'categories', updated.id, patch);
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/menu/categories/:id
+router.delete('/categories/:id', authorize('menu:write'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('categories', tenantFilter(req, { id: req.params.id }));
+    if (!ok) return res.status(404).json({ error: 'Category not found' });
+    await logAudit(req, 'CATEGORY_DELETED', 'categories', req.params.id, {});
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/menu
 router.get('/', authorize('menu:read'), async (req, res, next) => {
   try {

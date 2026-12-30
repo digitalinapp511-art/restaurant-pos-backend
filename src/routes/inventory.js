@@ -140,4 +140,37 @@ router.post('/expenses', authorize('expenses:write'), async (req, res, next) => 
   }
 });
 
+// DELETE /api/inventory/:id
+router.delete('/:id', authorize('inventory:write'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('inventory', tenantFilter(req, { id: req.params.id }));
+    if (!ok) return res.status(404).json({ error: 'Inventory item not found' });
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/inventory/suppliers/:id
+router.delete('/suppliers/:id', authorize('inventory:write'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('suppliers', tenantFilter(req, { id: req.params.id }));
+    if (!ok) return res.status(404).json({ error: 'Supplier not found' });
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/inventory/expenses/:id
+router.delete('/expenses/:id', authorize('expenses:write'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('expenses', tenantFilter(req, { id: req.params.id }));
+    if (!ok) return res.status(404).json({ error: 'Expense not found' });
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 module.exports = router;

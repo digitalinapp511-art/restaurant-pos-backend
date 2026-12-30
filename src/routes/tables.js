@@ -40,6 +40,34 @@ router.post('/', authorize('tables:write'), async (req, res, next) => {
   }
 });
 
+// PUT /api/tables/:id
+router.put('/:id', authorize('tables:write'), async (req, res, next) => {
+  try {
+    const patch = {};
+    for (const k of ['number', 'capacity', 'floor', 'status']) {
+      if (req.body[k] !== undefined) patch[k] = k === 'capacity' ? Number(req.body[k]) : req.body[k];
+    }
+    const updated = await store.update('tables', tenantFilter(req, { id: req.params.id }), patch);
+    if (!updated) return res.status(404).json({ error: 'Table not found' });
+    req.app.get('io')?.to(req.tenantId).emit('tables:updated', updated);
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/tables/:id
+router.delete('/:id', authorize('tables:write'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('tables', tenantFilter(req, { id: req.params.id }));
+    if (!ok) return res.status(404).json({ error: 'Table not found' });
+    req.app.get('io')?.to(req.tenantId).emit('tables:updated', { id: req.params.id, deleted: true });
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // PATCH /api/tables/:id/status
 router.patch('/:id/status', authorize('tables:write'), async (req, res, next) => {
   try {

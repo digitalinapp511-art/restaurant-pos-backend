@@ -1,4 +1,5 @@
 const express = require('express');
+const bcrypt = require('bcryptjs');
 const { store } = require('../db/store');
 const { authenticate, requireRoles, authorize } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
@@ -15,6 +16,91 @@ router.get('/restaurants', async (req, res, next) => {
     }
     const own = await store.find('restaurants', { id: req.tenantId });
     res.json(own);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/saas/restaurants (Super Admin creates a new restaurant + default branch + optional owner)
+router.post('/restaurants', requireRoles('super_admin'), async (req, res, next) => {
+  try {
+    const {
+      name,
+      legalName,
+      gstNumber = '',
+      fssaiNumber = '',
+      phone = '',
+      email = '',
+      address = '',
+      defaultGstPercent = 5,
+      defaultServiceChargePercent = 0,
+      invoicePrefix,
+      subscriptionPlan = 'Pro',
+      subscriptionStatus = 'active',
+      subscriptionRenewalDate,
+      ownerName,
+      ownerEmail,
+      ownerPassword,
+    } = req.body || {};
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'Restaurant name is required' });
+    }
+
+    const restaurant = await store.insert('restaurants', {
+      id: store.newId('rest'),
+      name: String(name).trim(),
+      legalName: String(legalName || name).trim(),
+      gstNumber,
+      fssaiNumber,
+      phone,
+      email: email ? String(email).trim().toLowerCase() : '',
+      address,
+      currency: 'INR',
+      currencySymbol: '₹',
+      defaultGstPercent: Number(defaultGstPercent) || 5,
+      defaultServiceChargePercent: Number(defaultServiceChargePercent) || 0,
+      invoicePrefix: (invoicePrefix || String(name).trim().slice(0, 3)).toUpperCase(),
+      subscriptionPlan,
+      subscriptionStatus,
+      subscriptionRenewalDate:
+        subscriptionRenewalDate || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+    });
+
+    const branch = await store.insert('branches', {
+      id: store.newId('br'),
+      restaurantId: restaurant.id,
+      name: 'Main Branch',
+      code: 'MAIN-01',
+      address,
+      phone,
+      active: true,
+    });
+
+    let owner = null;
+    if (ownerEmail && ownerPassword) {
+      const normalizedEmail = String(ownerEmail).trim().toLowerCase();
+      const exists = await store.findOne('users', { email: normalizedEmail });
+      if (exists) {
+        return res.status(409).json({ error: `Owner email '${normalizedEmail}' already exists` });
+      }
+      const created = await store.insert('users', {
+        id: store.newId('usr'),
+        name: String(ownerName || `${restaurant.name} Owner`).trim(),
+        email: normalizedEmail,
+        phone,
+        role: 'owner',
+        restaurantId: restaurant.id,
+        branchId: branch.id,
+        passwordHash: await bcrypt.hash(String(ownerPassword), 10),
+        active: true,
+      });
+      const { passwordHash, ...safeOwner } = created;
+      owner = safeOwner;
+    }
+
+    await logAudit(req, 'RESTAURANT_CREATED', 'restaurants', restaurant.id, { name: restaurant.name });
+    res.status(201).json({ restaurant, branch, owner });
   } catch (err) {
     next(err);
   }
@@ -47,10 +133,25 @@ router.put('/restaurants/:id', authorize('settings:write'), async (req, res, nex
   }
 });
 
+// DELETE /api/saas/restaurants/:id (Super Admin only)
+router.delete('/restaurants/:id', requireRoles('super_admin'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('restaurants', { id: req.params.id });
+    if (!ok) return res.status(404).json({ error: 'Restaurant not found' });
+    await logAudit(req, 'RESTAURANT_DELETED', 'restaurants', req.params.id, {});
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/saas/branches
 router.get('/branches', async (req, res, next) => {
   try {
-    const branches = await store.find('branches', { restaurantId: req.tenantId });
+    if (req.user.role === 'super_admin' && req.query.all === 'true') {
+      return res.json(await store.find('branches'));
+    }
+    const branches = await store.find('branches', req.tenantId ? { restaurantId: req.tenantId } : {});
     res.json(branches);
   } catch (err) {
     next(err);
@@ -60,12 +161,14 @@ router.get('/branches', async (req, res, next) => {
 // POST /api/saas/branches
 router.post('/branches', requireRoles('super_admin', 'owner'), async (req, res, next) => {
   try {
-    const { name, code, address, phone } = req.body || {};
+    const { name, code, address, phone, restaurantId } = req.body || {};
     if (!name) return res.status(400).json({ error: 'Branch name is required' });
+    const targetTenant = req.user.role === 'super_admin' ? (restaurantId || req.tenantId) : req.tenantId;
+    if (!targetTenant) return res.status(400).json({ error: 'restaurantId is required' });
     const branch = await store.insert('branches', {
       id: store.newId('br'),
-      restaurantId: req.tenantId,
-      name,
+      restaurantId: targetTenant,
+      name: String(name).trim(),
       code: code || `BR-${Math.floor(10 + Math.random() * 89)}`,
       address: address || '',
       phone: phone || '',
@@ -78,11 +181,104 @@ router.post('/branches', requireRoles('super_admin', 'owner'), async (req, res, 
   }
 });
 
+// PUT /api/saas/branches/:id
+router.put('/branches/:id', requireRoles('super_admin', 'owner'), async (req, res, next) => {
+  try {
+    const existing = await store.findOne('branches', { id: req.params.id });
+    if (!existing) return res.status(404).json({ error: 'Branch not found' });
+    if (req.user.role !== 'super_admin' && existing.restaurantId !== req.tenantId) {
+      return res.status(403).json({ error: 'Cannot modify branch of another restaurant' });
+    }
+    const patch = {};
+    for (const k of ['name', 'code', 'address', 'phone', 'active']) {
+      if (req.body[k] !== undefined) patch[k] = req.body[k];
+    }
+    const updated = await store.update('branches', { id: existing.id }, patch);
+    await logAudit(req, 'BRANCH_UPDATED', 'branches', existing.id, patch);
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/saas/branches/:id
+router.delete('/branches/:id', requireRoles('super_admin', 'owner'), async (req, res, next) => {
+  try {
+    const existing = await store.findOne('branches', { id: req.params.id });
+    if (!existing) return res.status(404).json({ error: 'Branch not found' });
+    if (req.user.role !== 'super_admin' && existing.restaurantId !== req.tenantId) {
+      return res.status(403).json({ error: 'Cannot delete branch of another restaurant' });
+    }
+    await store.remove('branches', { id: existing.id });
+    await logAudit(req, 'BRANCH_DELETED', 'branches', existing.id, { name: existing.name });
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/saas/subscriptions
 router.get('/subscriptions', async (req, res, next) => {
   try {
     const plans = await store.find('subscriptions');
     res.json(plans);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/saas/subscriptions (Super Admin only)
+router.post('/subscriptions', requireRoles('super_admin'), async (req, res, next) => {
+  try {
+    const { name, priceMonthly, maxBranches = 1, maxStaff = 10, features = [] } = req.body || {};
+    if (!name || priceMonthly === undefined) {
+      return res.status(400).json({ error: 'Plan name and priceMonthly are required' });
+    }
+    const plan = await store.insert('subscriptions', {
+      id: store.newId('plan'),
+      name: String(name).trim(),
+      priceMonthly: Number(priceMonthly),
+      maxBranches: Number(maxBranches),
+      maxStaff: Number(maxStaff),
+      features: Array.isArray(features) ? features : String(features).split(',').map((s) => s.trim()).filter(Boolean),
+    });
+    await logAudit(req, 'PLAN_CREATED', 'subscriptions', plan.id, { name: plan.name });
+    res.status(201).json(plan);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/saas/subscriptions/:id (Super Admin only)
+router.put('/subscriptions/:id', requireRoles('super_admin'), async (req, res, next) => {
+  try {
+    const patch = {};
+    for (const k of ['name', 'priceMonthly', 'maxBranches', 'maxStaff', 'features']) {
+      if (req.body[k] !== undefined) {
+        if (['priceMonthly', 'maxBranches', 'maxStaff'].includes(k)) patch[k] = Number(req.body[k]);
+        else if (k === 'features') {
+          patch[k] = Array.isArray(req.body[k])
+            ? req.body[k]
+            : String(req.body[k]).split(',').map((s) => s.trim()).filter(Boolean);
+        } else patch[k] = req.body[k];
+      }
+    }
+    const updated = await store.update('subscriptions', { id: req.params.id }, patch);
+    if (!updated) return res.status(404).json({ error: 'Subscription plan not found' });
+    await logAudit(req, 'PLAN_UPDATED', 'subscriptions', updated.id, patch);
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/saas/subscriptions/:id (Super Admin only)
+router.delete('/subscriptions/:id', requireRoles('super_admin'), async (req, res, next) => {
+  try {
+    const ok = await store.remove('subscriptions', { id: req.params.id });
+    if (!ok) return res.status(404).json({ error: 'Subscription plan not found' });
+    await logAudit(req, 'PLAN_DELETED', 'subscriptions', req.params.id, {});
+    res.json({ deleted: true });
   } catch (err) {
     next(err);
   }
