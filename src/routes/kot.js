@@ -49,25 +49,37 @@ router.post('/', authorize('kot:write'), async (req, res, next) => {
   }
 });
 
-// PATCH /api/kot/:id/status
+// PATCH /api/kot/:id/status (Diagram 2: new -> accepted -> preparing -> ready -> served)
 router.patch('/:id/status', authorize('kot:write'), async (req, res, next) => {
   try {
     const { status } = req.body || {};
-    if (!['new', 'preparing', 'ready', 'served', 'cancelled'].includes(status)) {
+    if (!['new', 'accepted', 'preparing', 'ready', 'served', 'cancelled'].includes(status)) {
       return res.status(400).json({ error: 'Invalid KOT status' });
     }
     const updated = await store.update('kot', tenantFilter(req, { id: req.params.id }), { status });
     if (!updated) return res.status(404).json({ error: 'KOT not found' });
 
     if (updated.orderId) {
-      const orderStatus = status === 'new' ? 'accepted' : status;
+      const orderStatus = status === 'new' ? 'pending' : status;
       const ord = await store.update('orders', tenantFilter(req, { id: updated.orderId }), {
         status: orderStatus,
       });
       if (ord) req.app.get('io')?.to(req.tenantId).emit('order:updated', ord);
     }
 
-    req.app.get('io')?.to(req.tenantId).emit('kot:updated', updated);
+    const io = req.app.get('io');
+    io?.to(req.tenantId).emit('kot:updated', updated);
+    if (status === 'ready') {
+      io?.to(req.tenantId).emit('waiter:notification', {
+        kotId: updated.id,
+        kotNumber: updated.kotNumber,
+        orderId: updated.orderId,
+        orderNumber: updated.orderNumber,
+        tableNumber: updated.tableNumber,
+        message: `${updated.kotNumber} (${updated.tableNumber}) is ready to serve!`,
+        timestamp: new Date().toISOString(),
+      });
+    }
     res.json(updated);
   } catch (err) {
     next(err);

@@ -1,6 +1,6 @@
 const express = require('express');
 const { store } = require('../db/store');
-const { authenticate, authorize, tenantFilter } = require('../middleware/auth');
+const { authenticate, authorize, hasPermission, tenantFilter } = require('../middleware/auth');
 const { nextKotNumber, round2 } = require('../utils/invoice');
 const { logAudit } = require('../utils/audit');
 
@@ -63,7 +63,12 @@ router.post('/', authorize('orders:write'), async (req, res, next) => {
     }
 
     const existingOrders = await store.find('orders', tenantFilter(req));
-    const orderNumber = `ORD-${String(1000 + existingOrders.length + 1)}`;
+    let maxOrdSeq = 1000;
+    for (const o of existingOrders) {
+      const n = parseInt(String(o.orderNumber || '').replace(/\D/g, ''), 10);
+      if (!Number.isNaN(n) && n > maxOrdSeq) maxOrdSeq = n;
+    }
+    const orderNumber = `ORD-${maxOrdSeq + 1}`;
     const normalizedItems = items.map((it) => ({
       menuItemId: it.menuItemId || it.id || '',
       name: it.name,
@@ -155,6 +160,11 @@ router.patch('/:id/status', authorize('orders:write'), async (req, res, next) =>
     const valid = ['pending', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'];
     if (!valid.includes(status)) {
       return res.status(400).json({ error: `Status must be one of: ${valid.join(', ')}` });
+    }
+    if (status === 'cancelled' && !hasPermission(req.user.role, 'orders:cancel')) {
+      return res.status(403).json({
+        error: `Forbidden: role '${req.user.role}' lacks permission [orders:cancel]`,
+      });
     }
     const patch = { status };
     if (status === 'cancelled') patch.cancelReason = cancelReason || 'Cancelled by staff';

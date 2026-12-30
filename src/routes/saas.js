@@ -165,6 +165,20 @@ router.post('/branches', requireRoles('super_admin', 'owner'), async (req, res, 
     if (!name) return res.status(400).json({ error: 'Branch name is required' });
     const targetTenant = req.user.role === 'super_admin' ? (restaurantId || req.tenantId) : req.tenantId;
     if (!targetTenant) return res.status(400).json({ error: 'restaurantId is required' });
+
+    if (req.user.role !== 'super_admin') {
+      const rest = await store.findOne('restaurants', { id: targetTenant });
+      const plans = await store.find('subscriptions');
+      const plan = plans.find((p) => p.name === rest?.subscriptionPlan);
+      if (plan?.maxBranches) {
+        const existingBranches = await store.find('branches', { restaurantId: targetTenant });
+        if (existingBranches.length >= Number(plan.maxBranches)) {
+          return res.status(403).json({
+            error: `Plan limit reached: ${plan.name} allows up to ${plan.maxBranches} branch(es). Please upgrade.`,
+          });
+        }
+      }
+    }
     const branch = await store.insert('branches', {
       id: store.newId('br'),
       restaurantId: targetTenant,

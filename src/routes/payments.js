@@ -81,13 +81,33 @@ router.post('/:id/refund', authorize('refund:approve'), async (req, res, next) =
   try {
     const payment = await store.findOne('payments', tenantFilter(req, { id: req.params.id }));
     if (!payment) return res.status(404).json({ error: 'Payment not found' });
+    if (payment.status === 'refunded') {
+      return res.status(400).json({ error: 'Payment is already refunded' });
+    }
     const updated = await store.update('payments', { id: payment.id }, {
       status: 'refunded',
       refundReason: req.body?.reason || 'Approved refund',
       refundedBy: req.user.name,
     });
+
+    // Keep linked invoice balance and status in sync after refund
+    let updatedInvoice = null;
+    if (payment.invoiceId) {
+      const inv = await store.findOne('invoices', tenantFilter(req, { id: payment.invoiceId }));
+      if (inv) {
+        const newPaid = round2(Math.max(0, Number(inv.paidAmount || 0) - Number(payment.amount || 0)));
+        const balanceDue = round2(Math.max(0, Number(inv.grandTotal || 0) - newPaid));
+        const paymentStatus = newPaid === 0 ? 'refunded' : balanceDue === 0 ? 'paid' : 'partial';
+        updatedInvoice = await store.update('invoices', { id: inv.id }, {
+          paidAmount: newPaid,
+          balanceDue,
+          paymentStatus,
+        });
+      }
+    }
+
     await logAudit(req, 'PAYMENT_REFUNDED', 'payments', payment.id, { amount: payment.amount });
-    res.json(updated);
+    res.json({ ...updated, invoice: updatedInvoice });
   } catch (err) {
     next(err);
   }

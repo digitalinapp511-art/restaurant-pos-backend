@@ -134,6 +134,20 @@ router.post('/users', async (req, res, next) => {
       ? null
       : (req.user.role === 'super_admin' ? (restaurantId || req.tenantId) : req.tenantId);
 
+    if (req.user.role !== 'super_admin' && targetRest) {
+      const rest = await store.findOne('restaurants', { id: targetRest });
+      const plans = await store.find('subscriptions');
+      const plan = plans.find((p) => p.name === rest?.subscriptionPlan);
+      if (plan?.maxStaff) {
+        const existingUsers = await store.find('users', { restaurantId: targetRest });
+        if (existingUsers.length >= Number(plan.maxStaff)) {
+          return res.status(403).json({
+            error: `Plan limit reached: ${plan.name} allows up to ${plan.maxStaff} staff user(s). Please upgrade.`,
+          });
+        }
+      }
+    }
+
     const user = await store.insert('users', {
       id: store.newId('usr'),
       name: String(name).trim(),

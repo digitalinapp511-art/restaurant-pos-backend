@@ -33,9 +33,29 @@ async function start() {
   });
   app.set('io', io);
 
+  const jwt = require('jsonwebtoken');
+
+  io.use((socket, next) => {
+    try {
+      const token = socket.handshake.auth?.token || socket.handshake.query?.token;
+      if (!token) return next(new Error('Authentication required'));
+      const decoded = jwt.verify(String(token), env.jwtSecret);
+      socket.user = decoded;
+      next();
+    } catch {
+      next(new Error('Invalid or expired socket token'));
+    }
+  });
+
   io.on('connection', (socket) => {
+    if (socket.user?.restaurantId) {
+      socket.join(socket.user.restaurantId);
+    }
     socket.on('join:tenant', (restaurantId) => {
-      if (restaurantId) socket.join(restaurantId);
+      if (!restaurantId) return;
+      if (socket.user?.role === 'super_admin' || socket.user?.restaurantId === restaurantId) {
+        socket.join(restaurantId);
+      }
     });
   });
 

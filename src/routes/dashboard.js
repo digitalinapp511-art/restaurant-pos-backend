@@ -15,7 +15,10 @@ router.get('/', authorize('dashboard:read'), async (req, res, next) => {
     const kots = await store.find('kot', tenantFilter(req, {}, { includeBranch: true }));
     const inventory = await store.find('inventory', tenantFilter(req, {}, { includeBranch: true }));
 
-    const todaySales = round2(invoices.reduce((s, i) => s + Number(i.grandTotal || 0), 0));
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const todayInvoices = invoices.filter((i) => String(i.createdAt || '').slice(0, 10) === todayKey);
+    const todaySales = round2(todayInvoices.reduce((s, i) => s + Number(i.grandTotal || 0), 0));
+    const totalSales = round2(invoices.reduce((s, i) => s + Number(i.grandTotal || 0), 0));
     const pendingOrders = orders.filter((o) =>
       ['pending', 'accepted', 'preparing', 'ready', 'served'].includes(o.status)
     ).length;
@@ -29,11 +32,13 @@ router.get('/', authorize('dashboard:read'), async (req, res, next) => {
       reserved: tables.filter((t) => t.status === 'reserved').length,
     };
 
-    const activeKots = kots.filter((k) => ['new', 'preparing', 'ready'].includes(k.status)).length;
+    const activeKots = kots.filter((k) => ['new', 'accepted', 'preparing', 'ready'].includes(k.status)).length;
     const lowStockAlerts = inventory.filter((i) => Number(i.quantity) <= Number(i.minStock || 0));
 
     res.json({
       todaySales,
+      totalSales,
+      todayInvoiceCount: todayInvoices.length,
       totalOrders: orders.length,
       pendingOrders,
       completedOrders,

@@ -47,9 +47,12 @@ router.get('/sales', authorize('reports:read'), async (req, res, next) => {
     const cancelledOrders = orders.filter((o) => o.status === 'cancelled');
 
     const dailyMap = {};
+    const monthlyMap = {};
     for (const inv of invoices) {
       const day = String(inv.createdAt || '').slice(0, 10) || 'today';
+      const month = day.slice(0, 7) || 'current';
       dailyMap[day] = round2((dailyMap[day] || 0) + Number(inv.grandTotal || 0));
+      monthlyMap[month] = round2((monthlyMap[month] || 0) + Number(inv.grandTotal || 0));
     }
 
     res.json({
@@ -68,7 +71,8 @@ router.get('/sales', authorize('reports:read'), async (req, res, next) => {
       },
       paymentBreakdown,
       bestSellers,
-      dailySales: Object.entries(dailyMap).map(([date, amount]) => ({ date, amount })),
+      dailySales: Object.entries(dailyMap).sort(([a], [b]) => b.localeCompare(a)).map(([date, amount]) => ({ date, amount })),
+      monthlySales: Object.entries(monthlyMap).sort(([a], [b]) => b.localeCompare(a)).map(([month, amount]) => ({ month, amount })),
       cancelledOrders,
     });
   } catch (err) {

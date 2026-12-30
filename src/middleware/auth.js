@@ -102,6 +102,14 @@ async function authenticate(req, res, next) {
       req.branchId = req.headers['x-branch-id'] || req.query.branchId || null;
     } else {
       req.tenantId = safeUser.restaurantId;
+      if (safeUser.restaurantId) {
+        const rest = await store.findOne('restaurants', { id: safeUser.restaurantId });
+        if (rest && rest.subscriptionStatus === 'suspended') {
+          return res.status(403).json({
+            error: 'Restaurant account is suspended. Please contact your SaaS administrator.',
+          });
+        }
+      }
       req.branchId =
         safeUser.role === 'owner'
           ? req.headers['x-branch-id'] || req.query.branchId || safeUser.branchId || null

@@ -22,11 +22,17 @@ router.post('/login', async (req, res, next) => {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    const token = signToken(user);
-    const { passwordHash, ...safeUser } = user;
     const restaurant = user.restaurantId
       ? await store.findOne('restaurants', { id: user.restaurantId })
       : null;
+    if (user.role !== 'super_admin' && restaurant?.subscriptionStatus === 'suspended') {
+      return res.status(403).json({
+        error: 'Restaurant account is suspended. Please contact your SaaS administrator.',
+      });
+    }
+
+    const token = signToken(user);
+    const { passwordHash, ...safeUser } = user;
     const branches = user.restaurantId
       ? await store.find('branches', { restaurantId: user.restaurantId })
       : [];
@@ -137,6 +143,11 @@ router.get('/me', authenticate, async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// GET /api/auth/roles (roles & permissions matrix)
+router.get('/roles', authenticate, (_req, res) => {
+  res.json(ROLE_PERMISSIONS);
 });
 
 module.exports = router;
